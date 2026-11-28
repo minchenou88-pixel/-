@@ -14,132 +14,162 @@ permissions:
   pull-requests: write
 
 jobs:
-  ask:
+  greet:
     if: github.event_name == 'issues' || github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+
     steps:
-      - name: Ask who they are
+      - name: Welcome message
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
           NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
         run: |
-          gh api repos/${GITHUB_REPOSITORY}/issues/$NUMBER/comments \
-            -f body="請問你是誰？"
+          gh issue comment "$NUMBER" \
+            --repo "$REPO" \
+            --body "請問你是誰？"
 
   process:
-    if: github.event_name == 'issue_comment'
+    if: github.event_name == 'issue_comment' && github.event.action == 'created'
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
 
       - name: Verify user and response
         id: verify
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COMMENTER: ${{ github.event.comment.user.login }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          IS_PR: ${{ github.event.issue.pull_request != null }}
         run: |
           set -euo pipefail
 
-          COMMENT=$(jq -r '.comment.body' "$GITHUB_EVENT_PATH")
-          COMMENTER=$(jq -r '.comment.user.login' "$GITHUB_EVENT_PATH")
-          NUMBER=$(jq -r '.issue.number' "$GITHUB_EVENT_PATH")
-          IS_PR=$(jq -r '.issue.pull_request != null' "$GITHUB_EVENT_PATH")
-
-          echo "Comment: [$COMMENT]"
+          echo "Comment: [$COMMENT_BODY]"
           echo "User: $COMMENTER"
-          echo "Number: $NUMBER"
+          echo "Number: ${{ github.event.issue.number }}"
           echo "Is PR: $IS_PR"
 
-          if [ "$COMMENT" != "Ouma" ]; then
-            echo "Rejected: Incorrect response."
+          if [[ "$COMMENT_BODY" != *"Ouma"* ]]; then
+            echo "authorized=false" >> "$GITHUB_OUTPUT"
+            echo "Ouma keyword not found."
             exit 0
           fi
 
-          if [ "$COMMENTER" = "ggghhh-7000" ] || [ "$COMMENTER" = "minchenou88-pixel" ]; then
-            echo "Authorized by allowlist."
+          AUTHORIZED=false
+
+          case "$COMMENTER" in
+            ggghhh-7000|minchenou88-pixel)
+              AUTHORIZED=true
+              echo "Authorized by allowlist."
+              ;;
+            *)
+              PERMISSION=$(gh api \
+                "repos/$REPO/collaborators/$COMMENTER/permission" \
+                --jq '.permission' 2>/dev/null || true)
+
+              if [[ "$PERMISSION" == "admin" ]]; then
+                AUTHORIZED=true
+                echo "Authorized as repository admin."
+              fi
+              ;;
+          esac
+
+          echo "authorized=$AUTHORIZED" >> "$GITHUB_OUTPUT"
+          echo "is_pr=$IS_PR" >> "$GITHUB_OUTPUT"
+
+          if [[ "$AUTHORIZED" != "true" ]]; then
+            echo "User not authorized."
+          fi
+
+      - name: Process Ouma request
+        if: steps.verify.outputs.authorized == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.issue.number }}
+          IS_PR: ${{ steps.verify.outputs.is_pr }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$IS_PR" == "true" ]]; then
+            echo "PR DETECTED"
+            echo "MERGE COMMAND STARTED"
+
+            gh pr merge "$NUMBER" \
+              --merge \
+              --repo "$REPO"
+
+            gh issue comment "$NUMBER" \
+              --repo "$REPO" \
+              --body "已合併此請求。"
+
+            echo "PR MERGED SUCCESSFULLY"
+
           else
-            PERMISSION=$(gh api \
-              "repos/${GITHUB_REPOSITORY}/collaborators/${COMMENTER}/permission" \
-              --jq '.permission' 2>/dev/null || echo "none")
+            echo "ISSUE DETECTED"
 
-            echo "Repository permission: $PERMISSION"
+            FILE="records/issues/issue-${NUMBER}.md"
+            BRANCH="ouma/issue-${NUMBER}-${GITHUB_RUN_ID}"
 
-            if [ "$PERMISSION" != "admin" ]; then
-              echo "Rejected: Not an authorized user or repository admin."
+            mkdir -p records/issues
+
+            if [[ -f "$FILE" ]]; then
+              echo "Issue record already exists."
+              gh issue comment "$NUMBER" \
+                --repo "$REPO" \
+                --body "此 Issue 已有自動紀錄，不重複建立。"
               exit 0
             fi
 
-            echo "Authorized repository administrator."
-          fi
+            printf '# Issue #%s: %s\n\n' \
+              "$NUMBER" "$ISSUE_TITLE" > "$FILE"
 
-          echo "verified=true" >> "$GITHUB_OUTPUT"
-          echo "number=$NUMBER" >> "$GITHUB_OUTPUT"
-          echo "is_pr=$IS_PR"
+            printf '%s\n' \
+              "$ISSUE_BODY" >> "$FILE"
 
-      - name: Merge PR
-        if: steps.verify.outputs.verified == 'true' && steps.verify.outputs.is_pr == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          NUMBER: ${{ steps.verify.outputs.number }}
-        run: |
-          set -euo pipefail
+            printf '\n\nOriginal issue: https://github.com/%s/issues/%s\n' \
+              "$REPO" "$NUMBER" >> "$FILE"
 
-          echo "PR DETECTED"
-          gh pr merge "$NUMBER" --merge
-
-          gh api repos/${GITHUB_REPOSITORY}/issues/$NUMBER/comments \
-            -f body="已合併此請求。"
-
-      - name: Create PR from Issue
-        if: steps.verify.outputs.verified == 'true' && steps.verify.outputs.is_pr == 'false'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          NUMBER: ${{ steps.verify.outputs.number }}
-        run: |
-          set -euo pipefail
-
-          TITLE=$(jq -r '.issue.title' "$GITHUB_EVENT_PATH")
-          BODY=$(jq -r '.issue.body // ""' "$GITHUB_EVENT_PATH")
-
-          DEFAULT_BRANCH=$(gh api repos/${GITHUB_REPOSITORY} --jq '.default_branch')
-          BRANCH="ouma-issue-${NUMBER}"
-
-          EXISTING=$(gh pr list \
-            --head "$BRANCH" \
-            --json number \
-            --jq '.[0].number // empty')
-
-          if [ -n "$EXISTING" ]; then
-            gh pr merge "$EXISTING" --merge
-          else
-            git config user.name "Ouma Bot"
+            git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-            git checkout "$DEFAULT_BRANCH"
-            git pull origin "$DEFAULT_BRANCH"
-            git checkout -b "$BRANCH"
+            git switch -c "$BRANCH"
 
-            mkdir -p automated-issues
+            git add "$FILE"
+            git commit -m "Add automatic record for issue #$NUMBER"
 
-            printf '# Issue %s\n\n%s\n\nOriginal issue: https://github.com/%s/issues/%s\n\n%s\n' \
-              "$NUMBER" "$TITLE" "$GITHUB_REPOSITORY" "$NUMBER" "$BODY" \
-              > "automated-issues/issue-${NUMBER}.md"
-
-            git add "automated-issues/issue-${NUMBER}.md"
-            git commit -m "Add automated record for issue #${NUMBER}"
-            git push origin "$BRANCH"
+            git push --set-upstream origin "$BRANCH"
 
             PR_URL=$(gh pr create \
-              --title "Automated PR for Issue #${NUMBER}" \
-              --body "Automatically generated from Issue #${NUMBER} after authorization." \
+              --repo "$REPO" \
               --base "$DEFAULT_BRANCH" \
-              --head "$BRANCH")
+              --head "$BRANCH" \
+              --title "Record Issue #$NUMBER: $ISSUE_TITLE" \
+              --body "Automatically generated by Ouma Bot from Issue #$NUMBER.")
 
-            PR_NUMBER=$(gh pr view "$PR_URL" --json number --jq '.number')
+            echo "Created PR: $PR_URL"
 
-            gh pr merge "$PR_NUMBER" --merge
+            PR_NUMBER=$(gh pr view "$PR_URL" \
+              --repo "$REPO" \
+              --json number \
+              --jq '.number')
+
+            gh pr merge "$PR_NUMBER" \
+              --merge \
+              --repo "$REPO"
+
+            gh issue comment "$NUMBER" \
+              --repo "$REPO" \
+              --body "已自動建立 PR 並合併。"
+
+            echo "ISSUE RECORD CREATED AND MERGED"
           fi
-
-          gh api repos/${GITHUB_REPOSITORY}/issues/$NUMBER/comments \
-            -f body="已自動建立 PR 並合併。"
