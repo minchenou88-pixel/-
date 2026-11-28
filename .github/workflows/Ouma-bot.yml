@@ -31,7 +31,10 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Verify comment
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify user and response
         id: verify
         env:
           GH_TOKEN: ${{ github.token }}
@@ -40,33 +43,39 @@ jobs:
 
           COMMENT=$(jq -r '.comment.body' "$GITHUB_EVENT_PATH")
           COMMENTER=$(jq -r '.comment.user.login' "$GITHUB_EVENT_PATH")
-          AUTHOR=$(jq -r '.issue.user.login' "$GITHUB_EVENT_PATH")
           NUMBER=$(jq -r '.issue.number' "$GITHUB_EVENT_PATH")
           IS_PR=$(jq -r '.issue.pull_request != null' "$GITHUB_EVENT_PATH")
 
-          echo "Comment received: [$COMMENT]"
-          echo "Commenter: $COMMENTER"
-          echo "Original author: $AUTHOR"
+          echo "Comment: [$COMMENT]"
+          echo "User: $COMMENTER"
           echo "Number: $NUMBER"
           echo "Is PR: $IS_PR"
 
           if [ "$COMMENT" != "Ouma" ]; then
-            echo "REJECTED: Response is not exactly Ouma."
+            echo "Rejected: Incorrect response."
             exit 0
           fi
 
-          echo "MATCH: Ouma"
+          if [ "$COMMENTER" = "ggghhh-7000" ] || [ "$COMMENTER" = "minchenou88-pixel" ]; then
+            echo "Authorized by allowlist."
+          else
+            PERMISSION=$(gh api \
+              "repos/${GITHUB_REPOSITORY}/collaborators/${COMMENTER}/permission" \
+              --jq '.permission' 2>/dev/null || echo "none")
 
-          if [ "$COMMENTER" != "$AUTHOR" ]; then
-            echo "REJECTED: Commenter is not the original author."
-            exit 0
+            echo "Repository permission: $PERMISSION"
+
+            if [ "$PERMISSION" != "admin" ]; then
+              echo "Rejected: Not an authorized user or repository admin."
+              exit 0
+            fi
+
+            echo "Authorized repository administrator."
           fi
-
-          echo "AUTHOR VERIFIED"
 
           echo "verified=true" >> "$GITHUB_OUTPUT"
           echo "number=$NUMBER" >> "$GITHUB_OUTPUT"
-          echo "is_pr=$IS_PR" >> "$GITHUB_OUTPUT"
+          echo "is_pr=$IS_PR"
 
       - name: Merge PR
         if: steps.verify.outputs.verified == 'true' && steps.verify.outputs.is_pr == 'true'
@@ -77,11 +86,7 @@ jobs:
           set -euo pipefail
 
           echo "PR DETECTED"
-          echo "MERGE COMMAND STARTED"
-
           gh pr merge "$NUMBER" --merge
-
-          echo "MERGE COMPLETED"
 
           gh api repos/${GITHUB_REPOSITORY}/issues/$NUMBER/comments \
             -f body="已合併此請求。"
@@ -93,8 +98,6 @@ jobs:
           NUMBER: ${{ steps.verify.outputs.number }}
         run: |
           set -euo pipefail
-
-          echo "ISSUE DETECTED"
 
           TITLE=$(jq -r '.issue.title' "$GITHUB_EVENT_PATH")
           BODY=$(jq -r '.issue.body // ""' "$GITHUB_EVENT_PATH")
@@ -108,12 +111,8 @@ jobs:
             --jq '.[0].number // empty')
 
           if [ -n "$EXISTING" ]; then
-            echo "Existing PR: $EXISTING"
             gh pr merge "$EXISTING" --merge
           else
-            git clone "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" repo
-            cd repo
-
             git config user.name "Ouma Bot"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
@@ -133,17 +132,14 @@ jobs:
 
             PR_URL=$(gh pr create \
               --title "Automated PR for Issue #${NUMBER}" \
-              --body "Automatically generated from Issue #${NUMBER} after Ouma confirmation." \
+              --body "Automatically generated from Issue #${NUMBER} after authorization." \
               --base "$DEFAULT_BRANCH" \
               --head "$BRANCH")
 
             PR_NUMBER=$(gh pr view "$PR_URL" --json number --jq '.number')
 
-            echo "CREATED PR: $PR_NUMBER"
             gh pr merge "$PR_NUMBER" --merge
           fi
-
-          echo "ISSUE PR MERGED"
 
           gh api repos/${GITHUB_REPOSITORY}/issues/$NUMBER/comments \
             -f body="已自動建立 PR 並合併。"
