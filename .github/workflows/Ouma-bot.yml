@@ -1,0 +1,107 @@
+
+name: Ouma Bot
+
+on:
+  issues:
+    types: [opened]
+  pull_request:
+    types: [opened]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+jobs:
+  ask:
+    if: github.event_name == 'issues' || github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ask
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+        run: |
+          gh api repos/${GITHUB_REPOSITORY}/issues/$NUMBER/comments \
+            -f body="請問你是誰？"
+
+  process:
+    if: github.event_name == 'issue_comment'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Process Ouma
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMENT: ${{ github.event.comment.body }}
+          COMMENTER: ${{ github.event.comment.user.login }}
+          AUTHOR: ${{ github.event.issue.user.login }}
+          NUMBER: ${{ github.event.issue.number }}
+          IS_PR: ${{ github.event.issue.pull_request != null }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+        run: |
+          set -e
+
+          if [ "$COMMENT" != "Ouma" ]; then
+            exit 0
+          fi
+
+          if [ "$COMMENTER" != "$AUTHOR" ]; then
+            exit 0
+          fi
+
+          if [ "$IS_PR" = "true" ]; then
+            gh pr merge "$NUMBER" --merge
+
+            gh api repos/${GITHUB_REPOSITORY}/issues/$NUMBER/comments \
+              -f body="已合併此請求。"
+
+            exit 0
+          fi
+
+          DEFAULT_BRANCH=$(gh api repos/${GITHUB_REPOSITORY} --jq '.default_branch')
+          BRANCH="ouma-issue-${NUMBER}"
+
+          EXISTING=$(gh pr list \
+            --head "$BRANCH" \
+            --json number \
+            --jq '.[0].number // empty')
+
+          if [ -n "$EXISTING" ]; then
+            gh pr merge "$EXISTING" --merge
+          else
+            git clone "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" repo
+            cd repo
+
+            git config user.name "Ouma Bot"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+            git checkout "$DEFAULT_BRANCH"
+            git pull origin "$DEFAULT_BRANCH"
+            git checkout -b "$BRANCH"
+
+            mkdir -p automated-issues
+
+            printf '# Issue %s\n\n%s\n\nOriginal issue: https://github.com/%s/issues/%s\n\n%s\n' \
+              "$NUMBER" "$ISSUE_TITLE" "$GITHUB_REPOSITORY" "$NUMBER" "$ISSUE_BODY" \
+              > "automated-issues/issue-${NUMBER}.md"
+
+            git add "automated-issues/issue-${NUMBER}.md"
+            git commit -m "Add automated record for issue #${NUMBER}"
+            git push origin "$BRANCH"
+
+            PR_URL=$(gh pr create \
+              --title "Automated PR for Issue #${NUMBER}" \
+              --body "Automatically generated from Issue #${NUMBER} after Ouma confirmation." \
+              --base "$DEFAULT_BRANCH" \
+              --head "$BRANCH")
+
+            PR_NUMBER=$(gh pr view "$PR_URL" --json number --jq '.number')
+
+            gh pr merge "$PR_NUMBER" --merge
+          fi
+
+          gh api repos/${GITHUB_REPOSITORY}/issues/$NUMBER/comments \
+            -f body="已自動建立 PR 並合併。"
