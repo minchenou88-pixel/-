@@ -19,7 +19,7 @@ jobs:
     if: github.event_name == 'issues' || github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      - name: Ask
+      - name: Ask who they are
         env:
           GH_TOKEN: ${{ github.token }}
           NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
@@ -30,36 +30,62 @@ jobs:
   process:
     if: github.event_name == 'issue_comment'
     runs-on: ubuntu-latest
+
     steps:
-      - name: Process Ouma
+      - name: Verify response
+        id: verify
         env:
           GH_TOKEN: ${{ github.token }}
-          COMMENT: ${{ github.event.comment.body }}
-          COMMENTER: ${{ github.event.comment.user.login }}
-          AUTHOR: ${{ github.event.issue.user.login }}
-          NUMBER: ${{ github.event.issue.number }}
-          IS_PR: ${{ github.event.issue.pull_request != null }}
-          ISSUE_TITLE: ${{ github.event.issue.title }}
-          ISSUE_BODY: ${{ github.event.issue.body }}
         run: |
           set -e
 
+          COMMENT=$(jq -r '.comment.body' "$GITHUB_EVENT_PATH")
+          COMMENTER=$(jq -r '.comment.user.login' "$GITHUB_EVENT_PATH")
+          AUTHOR=$(jq -r '.issue.user.login' "$GITHUB_EVENT_PATH")
+          NUMBER=$(jq -r '.issue.number' "$GITHUB_EVENT_PATH")
+          IS_PR=$(jq -r '.issue.pull_request != null' "$GITHUB_EVENT_PATH")
+
+          echo "Commenter: $COMMENTER"
+          echo "Issue/PR number: $NUMBER"
+          echo "Is PR: $IS_PR"
+
           if [ "$COMMENT" != "Ouma" ]; then
+            echo "Response does not match Ouma."
             exit 0
           fi
 
           if [ "$COMMENTER" != "$AUTHOR" ]; then
+            echo "Commenter is not the original author."
             exit 0
           fi
 
-          if [ "$IS_PR" = "true" ]; then
-            gh pr merge "$NUMBER" --merge
+          echo "verified=true" >> "$GITHUB_OUTPUT"
+          echo "number=$NUMBER" >> "$GITHUB_OUTPUT"
+          echo "is_pr=$IS_PR" >> "$GITHUB_OUTPUT"
 
-            gh api repos/${GITHUB_REPOSITORY}/issues/$NUMBER/comments \
-              -f body="已合併此請求。"
+      - name: Merge existing PR
+        if: steps.verify.outputs.verified == 'true' && steps.verify.outputs.is_pr == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ steps.verify.outputs.number }}
+        run: |
+          set -e
 
-            exit 0
-          fi
+          gh pr merge "$NUMBER" --merge
+
+          gh api repos/${GITHUB_REPOSITORY}/issues/$NUMBER/comments \
+            -f body="已合併此請求。"
+
+      - name: Create PR from Issue and merge
+        if: steps.verify.outputs.verified == 'true' && steps.verify.outputs.is_pr == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ steps.verify.outputs.number }}
+        run: |
+          set -e
+
+          TITLE=$(jq -r '.issue.title' "$GITHUB_EVENT_PATH")
+          BODY=$(jq -r '.issue.body // ""' "$GITHUB_EVENT_PATH")
 
           DEFAULT_BRANCH=$(gh api repos/${GITHUB_REPOSITORY} --jq '.default_branch')
           BRANCH="ouma-issue-${NUMBER}"
@@ -85,7 +111,7 @@ jobs:
             mkdir -p automated-issues
 
             printf '# Issue %s\n\n%s\n\nOriginal issue: https://github.com/%s/issues/%s\n\n%s\n' \
-              "$NUMBER" "$ISSUE_TITLE" "$GITHUB_REPOSITORY" "$NUMBER" "$ISSUE_BODY" \
+              "$NUMBER" "$TITLE" "$GITHUB_REPOSITORY" "$NUMBER" "$BODY" \
               > "automated-issues/issue-${NUMBER}.md"
 
             git add "automated-issues/issue-${NUMBER}.md"
