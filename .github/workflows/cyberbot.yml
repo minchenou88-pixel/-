@@ -1,0 +1,186 @@
+name: 賽博審判帝國機器人
+
+on:
+  issues:
+    types: [opened, reopened]
+  issue_comment:
+    types: [created]
+  pull_request:
+    types: [opened, reopened, synchronize]
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: cyberbot-repository
+  cancel-in-progress: false
+
+jobs:
+  bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Run Cyberbot
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const ev = context.eventName, p = context.payload;
+            const now = () => new Date().toLocaleString('zh-TW', {timeZone:'Asia/Taipei'});
+            const DB = '好感度資料庫.json', TRAP = '管理員最高權限密碼.txt';
+            const trapText = '# FAKE SECRET - HONEYPOT\nADMIN_TOKEN=FAKE_NOT_A_REAL_TOKEN\n';
+            const read = async path => {
+              try {
+                const r = await github.rest.repos.getContent({owner,repo,path});
+                return {text:Buffer.from(r.data.content,'base64').toString('utf8'),sha:r.data.sha};
+              } catch(e) { if(e.status===404) return null; throw e; }
+            };
+            const put = async (path,text,msg,sha) => github.rest.repos.createOrUpdateFileContents({
+              owner,repo,path,message:msg,content:Buffer.from(text,'utf8').toString('base64'),...(sha?{sha}:{})
+            });
+            const dbFile = await read(DB);
+            let db = dbFile ? JSON.parse(dbFile.text) : {};
+            const user = n => {
+              if(!db[n]) db[n]={score:0,visits:0,tamperCount:0,bounty:0,labels:[],labelHistory:[],warnings:[]};
+              let u=db[n];
+              if(typeof u.score!=='number')u.score=0;
+              for(const k of ['visits','tamperCount','bounty'])if(typeof u[k]!=='number')u[k]=0;
+              for(const k of ['labels','labelHistory','warnings'])if(!Array.isArray(u[k]))u[k]=[];
+            };
+            const title = s => s < -150 ? '⛓️ 死刑犯' : s < 0 ? '💀 敵對黑名單' : s < 20 ? '😐 路過的陌生人' : s < 50 ? '🙂 友善的熟面孔' : s < 100 ? '🔥 超級死黨' : '👑 滿級 VIP 榮譽貴賓';
+            const num = ev==='issues' ? p.issue?.number : ev==='issue_comment' ? p.issue?.number : p.pull_request?.number;
+            const issue = ev==='issues' ? p.issue : ev==='issue_comment' ? p.issue : p.pull_request;
+            const sender = ev==='issue_comment' ? p.comment.user.login : issue?.user?.login;
+            const comment = body => github.rest.issues.createComment({owner,repo,issue_number:num,body});
+            const ensureTrap = async()=>{if(!(await read(TRAP)))await put(TRAP,trapText,'🎣 建立自動蜜罐誘餌檔');};
+            const label = async (name,tag,color,reason) => {
+              user(name);
+              if(num) {
+                try { await github.rest.issues.addLabels({owner,repo,issue_number:num,labels:[tag]}); }
+                catch(_) {
+                  try {
+                    await github.rest.issues.createLabel({owner,repo,name:tag,color:/^[0-9A-Fa-f]{6}$/.test(color||'')?color:'D93F0B'});
+                    await github.rest.issues.addLabels({owner,repo,issue_number:num,labels:[tag]});
+                  } catch(_) {}
+                }
+              }
+              db[name].labels=[...new Set([...db[name].labels,tag])];
+              db[name].labelHistory.push({date:now(),label:tag,event:reason||'事件記錄'});
+            };
+            const board = async reason => {
+              const r=await read('README.md'), original=r?.text||'# Repository\n';
+              const start='<!-- BOT-BOARD-START -->',end='<!-- BOT-BOARD-END -->';
+              const top=Object.entries(db).sort((a,b)=>b[1].score-a[1].score).slice(0,3);
+              const low=Object.entries(db).filter(x=>x[1].score<0).sort((a,b)=>a[1].score-b[1].score).slice(0,5);
+              const bounty=Object.entries(db).filter(x=>x[1].bounty>0).sort((a,b)=>b[1].bounty-a[1].bounty).slice(0,10);
+              const lines=[
+                '## 🤖 自動戰況看板',`更新：${now()}`,'','### 🏆 Top 3 英雄榜','| 名次 | 使用者 | 分數 | 來訪 |','|---|---|---:|---:|',
+                ...top.map((x,i)=>`| ${i+1} | @${x[0]} | ${x[1].score} | ${x[1].visits} |`),'','### 🚨 黑名單恥辱柱','| 使用者 | 分數 | 前科 |','|---|---:|---:|',
+                ...(low.length?low.map(x=>`| @${x[0]} | ${x[1].score} | ${x[1].tamperCount} |`):['| 無 | - | - |']),
+                '','### 🎯 懸賞榜','| 目標 | 懸賞 |','|---|---:|',
+                ...(bounty.length?bounty.map(x=>`| @${x[0]} | ${x[1].bounty} |`):['| 無 | - |']),
+                '','### 📜 指令操作手冊','- /好感度 或 @帳號/好感度','- /決鬥 @帳號','- /懸賞 @帳號 分數','- /俄羅斯輪盤','- /寫悔過書（需包含「我錯了」及「對不起機器人大人」）','- /保釋 @帳號（VIP 100 分以上）','- /呼叫管理 說明','',`<sub>${reason}</sub>`
+              ].join('\n');
+              const block=`${start}\n${lines}\n${end}`;
+              const updated=original.includes(start)&&original.includes(end)?original.replace(new RegExp(`${start}[\\s\\S]*?${end}`),block):`${original.trimEnd()}\n\n${block}\n`;
+              if(updated!==original)await put('README.md',updated,'🤖 更新互動戰況看板',r?.sha);
+            };
+            const save = async reason => {
+              await put(DB,JSON.stringify(db,null,2)+'\n',`🤖 ${reason}`,dbFile?.sha);
+              await board(reason);
+            };
+
+            // Inspect PR file changes without checkout or executing contributor code.
+            if(ev==='pull_request') {
+              const pr=p.pull_request, author=pr.user.login;
+              if(author.toLowerCase()===owner.toLowerCase()){await ensureTrap();return;}
+              const files=await github.paginate(github.rest.pulls.listFiles,{owner,repo,pull_number:pr.number,per_page:100});
+              const trap=files.some(f=>f.filename===TRAP&&['added','modified','removed'].includes(f.status));
+              const altered=files.some(f=>f.filename===DB&&['added','modified','removed'].includes(f.status));
+              if(trap||altered){
+                user(author);const old=db[author].score;db[author].visits++;
+                if(trap)db[author].score-=80;
+                if(altered){db[author].score-=100;db[author].tamperCount++;}
+                await label(author,trap?'🎣 蜜罐上鉤者・間諜逮捕':'🚨 企圖竄改資料庫・已封鎖','D93F0B',trap?'觸碰蜜罐誘餌':'試圖修改受保護資料庫');
+                if(altered&&db[author].tamperCount>=2)await github.rest.issues.create({owner,repo,title:`🚨 資料庫竄改事件：@${author}`,body:`PR #${pr.number} 竄改資料庫，累計 ${db[author].tamperCount} 次。`});
+                try{await github.rest.issues.createComment({owner,repo,issue_number:pr.number,body:`🛡️ @${author} 偵測到受保護檔案變更。分數 ${old} → ${db[author].score}。此 PR 將關閉，請管理員審查。`});}catch(_){}
+                try{await github.rest.pulls.update({owner,repo,pull_number:pr.number,state:'closed'});}catch(_){}
+                await save('記錄受保護檔案變更');return;
+              }
+              await ensureTrap();return;
+            }
+
+            if(!num||!sender)return;
+            if(sender.toLowerCase()===owner.toLowerCase()){await ensureTrap();return;}
+            const text=(ev==='issue_comment'?p.comment.body:(issue.title||'')+'\n'+(issue.body||'')).trim();
+            user(sender);await ensureTrap();
+
+            const q=text.match(/@([a-zA-Z0-9-]+)\s*\/好感度/)||text.match(/\/好感度\s*@([a-zA-Z0-9-]+)/);
+            if(q||text.includes('/好感度')){
+              const name=q?q[1]:sender,key=Object.keys(db).find(k=>k.toLowerCase()===name.toLowerCase());
+              if(!key)return comment(`🔎 @${name} 尚未有資料（0 分）。`);
+              const u=db[key];
+              return comment(`## 🔎 @${key}\n- 分數：**${u.score}**\n- 稱號：${title(u.score)}\n- 來訪：${u.visits}\n- 竄改前科：${u.tamperCount}\n- 懸賞：${u.bounty}\n- 標籤：${u.labels.join('、')||'無'}\n- 標籤歷史：\n${u.labelHistory.map(x=>`- ${x.date}｜${x.label}｜${x.event}`).join('\n')||'無'}`);
+            }
+
+            const duel=text.match(/\/決鬥\s*@([a-zA-Z0-9-]+)/);
+            if(duel){
+              const op=duel[1];if(op.toLowerCase()===sender.toLowerCase())return comment('不能和自己決鬥，請指定其他帳號。');
+              const k=Object.keys(db).find(x=>x.toLowerCase()===op.toLowerCase())||op;user(k);
+              const a=Math.floor(Math.random()*80)+20+Math.max(0,Math.floor(db[sender].score/10));
+              const b=Math.floor(Math.random()*80)+20+Math.max(0,Math.floor(db[k].score/10));
+              const win=a>=b?sender:k,lose=a>=b?k:sender;db[win].score+=30;db[lose].score-=30;
+              const prize=db[lose].bounty||0;if(prize){db[win].score+=prize;db[lose].bounty=0;}
+              await save('決鬥結算');return comment(`⚔️ 決鬥結果\n@${sender} 傷害 ${a}｜@${k} 傷害 ${b}\n勝者：@${win}（+30${prize?`，領取賞金 ${prize}`:''}）\n@${lose} -30\n目前分數：@${win} ${db[win].score}｜@${lose} ${db[lose].score}`);
+            }
+
+            const bm=text.match(/\/懸賞\s*@([a-zA-Z0-9-]+)\s+(\d+)/);
+            if(bm){
+              const target=bm[1],amount=parseInt(bm[2],10);if(amount<10)return comment('懸賞至少 10 分。');
+              if(db[sender].score<amount)return comment(`餘額不足，目前 ${db[sender].score} 分。`);
+              const k=Object.keys(db).find(x=>x.toLowerCase()===target.toLowerCase())||target;user(k);
+              db[sender].score-=amount;db[k].bounty+=amount;
+              await label(k,'🎯 全服懸賞','D93F0B',`@${sender} 發布 ${amount} 分懸賞`);
+              await save('發布懸賞');return comment(`🎯 @${sender} 已對 @${k} 發布 ${amount} 分懸賞。累積賞金 ${db[k].bounty}。`);
+            }
+
+            if(text.includes('/俄羅斯輪盤')){
+              const shot=Math.floor(Math.random()*6),old=db[sender].score;
+              if(shot===0){db[sender].score=Math.min(0,old)-200;await label(sender,'💀 輪盤中彈','000000','俄羅斯輪盤中彈');await save('輪盤中彈');await comment(`💥 中彈！分數 ${old} → ${db[sender].score}。`);try{await github.rest.issues.update({owner,repo,issue_number:num,state:'closed'});}catch(_){}try{await github.rest.issues.lock({owner,repo,issue_number:num,lock_reason:'resolved'});}catch(_){}return;}
+              db[sender].score+=50;await save('輪盤倖存');return comment(`🔫 空包彈！@${sender} +50 分（${old} → ${db[sender].score}）。`);
+            }
+
+            if(text.includes('/寫悔過書')){
+              const old=db[sender].score;if(old>=0)return comment(`@${sender} 目前分數 ${old}，不需要悔過。`);
+              if(text.includes('我錯了')&&text.includes('對不起機器人大人')){
+                db[sender].score=0;await label(sender,'🕊️ 悔過洗白者','0E8A16','完成悔過書');await save('悔過書通過');return comment(`🕊️ 悔過書通過！分數 ${old} → 0。`);
+              }
+              db[sender].score-=25;db[sender].warnings.push(`${now()} 悔過書未達要求（-25）`);await save('悔過書未通過');return comment(`💢 悔過書未通過，再扣 25 分（目前 ${db[sender].score}）。需包含「我錯了」及「對不起機器人大人」。`);
+            }
+
+            const bail=text.match(/\/保釋\s*@([a-zA-Z0-9-]+)/);
+            if(bail){
+              if(db[sender].score<100){db[sender].score-=10;await save('保釋權限不足');return comment(`🚫 VIP 門檻為 100 分。扣 10 分後目前 ${db[sender].score}。`);}
+              const key=Object.keys(db).find(k=>k.toLowerCase()===bail[1].toLowerCase());if(!key||db[key].score>=0)return comment('指定對象不存在或目前不是負分。');
+              const old=db[key].score;db[sender].score-=30;db[key].score=0;await label(key,'🤝 VIP 保釋出獄','1D76DB',`由 @${sender} 保釋（${old} → 0）`);await save('VIP 保釋');return comment(`🤝 @${sender} 支付 30 分保釋 @${key}，對方 ${old} → 0。`);
+            }
+
+            if(text.includes('/呼叫管理')){
+              const reason=text.replace('/呼叫管理','').trim()||'未提供說明';await label(sender,'🚨 緊急呼叫管理員','D93F0B',reason);await save('呼叫管理');return comment(`🚨 已通知儲存庫管理員 @${owner}。內容：${reason}`);
+            }
+
+            // General scoring: message length is not used as a negative signal.
+            const hour=Number(new Date(new Date().toLocaleString('en-US',{timeZone:'Asia/Taipei'})).getHours());
+            const toxic=['爛','垃圾','白痴','智障','廢物','滾'];
+            const polite=['請問','謝謝','感謝','幫忙','辛苦','你好','您好','請教'];
+            let delta=5,note='一般互動';
+            if(toxic.some(w=>text.includes(w))){delta=-15;note='不文明詞語';await label(sender,'⚠️ 言行提醒','E99695',note);db[sender].warnings.push(`${now()} ${note}（-15）`);}
+            else if(polite.some(w=>text.includes(w))){delta=15;note='禮貌互動';}
+            else if(hour>=1&&hour<6){delta=2;note='深夜來訪';}
+            db[sender].score+=delta;db[sender].visits++;
+            if(db[sender].score>=100)await label(sender,'👑 滿級 VIP 貴賓','FBCA04','分數達到 100');
+            const score=db[sender].score;await save('一般互動計分');
+            const reply=score<0?`@${sender}，目前 ${score} 分。可使用 /寫悔過書，或由 VIP /保釋 @${sender}。`:score<20?`你好 @${sender}，${note}（${delta>=0?'+':''}${delta}），目前 ${score} 分。`:score<50?`@${sender}，${note}（${delta>=0?'+':''}${delta}），目前 ${score} 分。`:score<100?`@${sender}，${note}（${delta>=0?'+':''}${delta}），目前 ${score} 分，快達 VIP。`:`👑 VIP @${sender}，${note}（${delta>=0?'+':''}${delta}），目前 ${score} 分。`;
+            await comment(`${reply}\n\n${title(score)}｜來訪 ${db[sender].visits} 次｜警告 ${db[sender].warnings.length} 次\n\n指令：/好感度｜/決鬥 @帳號｜/懸賞 @帳號 分數｜/俄羅斯輪盤｜/寫悔過書｜/保釋 @帳號｜/呼叫管理`);
